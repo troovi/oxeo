@@ -42,6 +42,9 @@ export class MongoCollectionDriver<Scheme extends CollectionScheme> implements C
 
     const factory = new DefinitionsFactory(dataScheme)
 
+    // пустой объект — значение поля, а не его отсутствие: без `minimize: false` mongoose выбрасывает `{}` при сохранении
+    const options = { minimize: false }
+
     const getModel = <T>(model: string, schema: Schema): Model<T> => {
       return connection.models[model] ?? connection.model(model, schema)
     }
@@ -53,13 +56,14 @@ export class MongoCollectionDriver<Scheme extends CollectionScheme> implements C
       const baseDefinition = factory.createForScheme(scheme)
 
       if (scheme.type === 'base') {
-        this.collections[model] = getModel(model, new Schema(baseDefinition))
+        this.collections[model] = getModel(model, new Schema(baseDefinition, options))
       }
 
       if (scheme.type === 'discriminated') {
         this.collections[model] = getModel(
           model,
           new Schema(baseDefinition, {
+            ...options,
             discriminatorKey: scheme.discriminatorKey
           })
         )
@@ -72,7 +76,7 @@ export class MongoCollectionDriver<Scheme extends CollectionScheme> implements C
         for (const discriminator of scheme.discriminators) {
           const discriminatedModel = this.collections[model].discriminator(
             discriminator.name,
-            new Schema(factory.createDefinitionScheme(discriminator)),
+            new Schema(factory.createDefinitionScheme(discriminator), options),
             discriminator.value
           )
 

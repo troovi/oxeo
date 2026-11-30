@@ -1,4 +1,5 @@
 import { caseAAA } from './basic/creating'
+import { caseAAB } from './basic/creating-empty-json'
 import { caseDWO } from './basic/creating-discriminated'
 import { caseFIX, caseJRO, caseKRO } from './basic/error-model-not-exists'
 import { caseFIA, caseFIB, caseFIC } from './basic/find-methods'
@@ -55,6 +56,7 @@ import {
 export const cases = [
   // basic
   caseAAA,
+  caseAAB,
   caseDWO,
   caseFIX,
   caseJRO,
@@ -128,6 +130,7 @@ export const cases = [
 export {
   // basic
   caseAAA,
+  caseAAB,
   caseDWO,
   caseFIX,
   caseJRO,
