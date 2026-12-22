@@ -108,7 +108,25 @@ export const observeChanges = <T extends object>(source: T, mutate: (draft: T) =
       return latest(state) as V
     }
 
-    return value
+    if (!isDraftable(value)) {
+      return value
+    }
+
+    // В новом объекте или массиве могут остаться части черновика, например в [...draft.items].
+    // Входной объект не меняем, копируем только ветки, в которых встретились прокси.
+    let copy: object | null = null
+
+    for (const key of Object.keys(value)) {
+      const child = Reflect.get(value, key)
+      const unwrapped = unwrapValue(child)
+
+      if (unwrapped !== child) {
+        copy ??= shallowCopy(value)
+        Reflect.set(copy, key, unwrapped)
+      }
+    }
+
+    return (copy ?? value) as V
   }
 
   const createProxy = <V extends object>(state: DraftState): V => {
