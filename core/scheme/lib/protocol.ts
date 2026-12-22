@@ -71,10 +71,12 @@ export namespace QueryResults {
     count: number
   }
 
-  /** Результат `view`: значение и коллекции, которые представление читало, — по ним клиент знает, когда перезапросить. */
+  /** Результат представления. Коллекции нужны для совместимости и ответов, которые не попали в кэш. */
   export interface Value {
     value: unknown
     reads: string[]
+    /** Номер значения в кэше текущего запуска. Прежние серверы номер не присылают. */
+    viewId?: number
   }
 
   /**
@@ -130,4 +132,6 @@ export interface DomainEvent<R = unknown> {
   ctx: DomainContextOf
   result: R
   changes: RecordVersion[]
+  /** Номера устаревших значений. null сбрасывает всё, без поля клиент сверяет коллекции reads. */
+  invalidatedViews?: number[] | null
 }

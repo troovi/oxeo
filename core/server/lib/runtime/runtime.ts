@@ -2,7 +2,7 @@
  * Рантайм доменов — серверная сторона. Вызовы выполняются строго по одному: актор и момент — в контексте, событие
  * получает ревизию, новые версии записей, которые тронула операция, и уходит всем клиентам. Пакеты запросов клиентов идут
  * мимо очереди вызовов; представления считаются по запросу и кэшируются до события, которое тронет прочитанные ими
- * коллекции. Домены, представления и их сервисы собирает контейнер (`container.ts`), схемы параметров — `@Params` на
+ * записи или изменит выборку. Домены, представления и их сервисы собирает контейнер (`container.ts`), схемы параметров — `@Params` на
  * методах. Транспорт, авторизацию и часовой пояс задаёт приложение через опции; фреймворк (NestJS и т. п.) остаётся
  * снаружи.
  */
@@ -35,6 +35,8 @@ import type { CollectionWrite } from '../core/data-processor'
 import { getGuaranteedValueByAddress } from '../utils'
 import { Container, InjectionError, Token } from './container'
 import { CounterCollection, CounterKey, createIdSource } from './ids'
+import { ViewCache } from './view-cache'
+import { ViewChange, ViewReads } from './view-reads'
 
 // types
 
@@ -48,12 +50,6 @@ interface ReadableCollection {
 /** Экземпляр представлений глазами рантайма: методы вызываются по именам из запроса. */
 interface ViewInstance {
   [method: string]: (params: unknown, ctx: ViewContextOf) => Promise<unknown>
-}
-
-/** Посчитанное представление: значение и коллекции, которые оно читало. */
-interface ViewValue {
-  value: unknown
-  reads: string[]
 }
 
 /** Методы коллекции, которые меняют данные: представлению они недоступны. */
@@ -241,19 +237,12 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
   private queue = new QueueManager()
   private services: { [domain: string]: DomainInstance } = {}
   /** Записи, которые тронул текущий вызов: модель и id; записи счётчиков не собираются. */
-  private touched = new Map<string, CollectionWrite>()
+  private touched = new Map<string, CollectionWrite[]>()
   private isRecording = false
 
   // views
 
-  /** Кэш значений представлений: ключ — представление, метод, параметры и идентичность. */
-  private viewCache = new Map<string, ViewValue>()
-  /** День, на который посчитаны значения кэша: с новым днём кэш пуст. */
-  private cacheDay: string | null = null
-  /** Номер изменения данных: растёт с каждой операцией, которая писала, и с удачной, и с упавшей. */
-  private stamp = 0
-  /** Номер последнего изменения коллекции: значение, посчитанное под изменение, в кэш не кладётся. */
-  private changedAt = new Map<string, number>()
+  private readonly viewCache = new ViewCache()
 
   // injection
 
@@ -301,7 +290,7 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
     }
 
     for (const name in views) {
-      this.viewScope(new Set()).get(views[name])
+      this.viewScope(new ViewReads()).get(views[name])
     }
 
     this.domainParams = registryOf(domains)
@@ -314,9 +303,16 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
     const counterModel = scheme.collectionsScheme[counterCollection as string].name
 
     dataSource.subscribeWrites((write) => {
-      if (this.isRecording && write.model !== counterModel) {
-        this.touched.set(`${write.model}:${write.id}`, write)
+      if (!this.isRecording || write.model === counterModel) {
+        return
       }
+
+      // Драйвер памяти меняет объект на месте. Для проверки выхода из фильтра нужна прежняя версия.
+      const key = `${write.model}:${write.id}`
+      const writes = this.touched.get(key) ?? []
+
+      writes.push(structuredClone(write))
+      this.touched.set(key, writes)
     })
   }
 
@@ -360,6 +356,8 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
 
         this.isRecording = false
 
+        // Пока драйвер читает итоговые записи, ответ на запрос ещё относится к предыдущей ревизии.
+        const { changes, invalidatedViews } = await this.changesOf()
         const event: DomainEvent<DomainRoutes<T>[D][M]['answer']> = {
           epoch: this.epoch,
           revision: ++this.lastRevision,
@@ -368,21 +366,23 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
           params,
           ctx,
           result: result as DomainRoutes<T>[D][M]['answer'],
-          changes: await this.changesOf()
+          changes,
+          invalidatedViews
         }
 
-        this.forgetViews(event.changes.map((version) => version.collection))
         this.options.broadcast(event)
         return event
       } catch (error) {
         this.isRecording = false
 
         if (this.touched.size > 0) {
-          this.forgetViews([...this.touched.values()].map((write) => this.collectionOf[write.model]))
+          this.viewCache.reset()
           this.options.onPartialWrite({ call, writes: this.touched.size, error })
         }
 
         throw error
+      } finally {
+        this.touched.clear()
       }
     })
   }
@@ -411,14 +411,19 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
   private async changesOf() {
     const changes: RecordVersion[] = []
 
-    for (const { model, id } of this.touched.values()) {
+    const versions: ViewChange[] = []
+
+    for (const writes of this.touched.values()) {
+      const { model, id } = writes[0]
       const collection = this.collectionOf[model]
       const record = await this.collections[collection].get(id)
 
+      versions.push({ collection, id, record, writes })
       changes.push({ collection, id, record: record && this.serialize(record) })
     }
 
-    return changes
+    const invalidatedViews = this.viewCache.invalidate(versions, this.options.today(Date.now()))
+    return { changes, invalidatedViews }
   }
 
   // queries
@@ -494,12 +499,7 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
     return { actor, today: this.options.today(Date.now()) }
   }
 
-  /**
-   * Значение представления: из кэша или расчётом. Кэш — на день: ключ — представление, метод, параметры и идентичность.
-   * Расчёт идёт в своей области контейнера над коллекциями, которые записывают прочитанное и не дают писать: класс
-   * представлений и его сервисы собираются заново. Значение, посчитанное, пока операция меняла прочитанные коллекции,
-   * отдаётся, но в кэш не кладётся.
-   */
+  /** Ключ учитывает и параметры, и идентичность зрителя. Условия чтений в ответ не попадают. */
   private async resolveView({ item, identity, ctx }: ResolveViewParams<Identity, Actor>) {
     const params = parseWith({
       registry: this.viewParams,
@@ -510,30 +510,12 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
     })
     const key = JSON.stringify([item.view, item.method, params, identity])
 
-    if (this.cacheDay !== ctx.today) {
-      this.viewCache.clear()
-      this.cacheDay = ctx.today
-    }
+    return this.viewCache.resolve(key, ctx.today, (reads) => {
+      const ViewClass = (this.options.views as ViewsMap)[item.view]
+      const instance = this.viewScope(reads).get(ViewClass) as ViewInstance
 
-    const cached = this.viewCache.get(key)
-
-    if (cached) {
-      return cached
-    }
-
-    const startedAt = this.stamp
-    const reads = new Set<string>()
-    const ViewClass = (this.options.views as ViewsMap)[item.view]
-    const instance = this.viewScope(reads).get(ViewClass) as ViewInstance
-    const value = await instance[item.method](params, ctx)
-    const result = { value: structuredClone(value), reads: [...reads] }
-    const isStale = result.reads.some((collection) => (this.changedAt.get(collection) ?? 0) > startedAt)
-
-    if (!isStale) {
-      this.viewCache.set(key, result)
-    }
-
-    return result
+      return instance[item.method](params, ctx)
+    })
   }
 
   /**
@@ -541,15 +523,15 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
    * прочитанного, выдачи идентификаторов нет, экземпляры области рантайма в неё не попадают — их чтения прошли бы мимо
    * учёта.
    */
-  private viewScope(reads: Set<string>) {
+  private viewScope(reads: ViewReads) {
     const collections = this.readOnlyCollections(reads)
     const values = new Map<Token, unknown>([[Collections, collections]])
 
     return this.container.child({ where: 'в представлении', values })
   }
 
-  /** Коллекции для расчёта представления: каждое обращение записывает коллекцию в `reads`, запись — отказ. */
-  private readOnlyCollections(reads: Set<string>) {
+  /** Запоминаем вызов метода и его условия, в том числе у сервисов представления. Запись запрещена. */
+  private readOnlyCollections(reads: ViewReads) {
     const collections = this.collections
 
     return new Proxy(collections, {
@@ -572,26 +554,23 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
               throw new DomainError('forbidden', `View cannot write ${name}.${String(method)}`)
             }
 
-            reads.add(name)
-            return (member as (...args: unknown[]) => unknown).bind(inner)
+            return (...args: unknown[]) => {
+              if (method === 'getExternalRelations') {
+                // Внешние ссылки читаются по таблицам, их меняют записи ссылающихся моделей.
+                const model = this.scheme.collectionsScheme[name].name
+
+                for (const ref of this.scheme.models[model].refscheme.inverseRefs) {
+                  reads.track(this.collectionOf[ref.model], 'getAll', undefined)
+                }
+              }
+
+              reads.track(name, String(method), args[0])
+              return Reflect.apply(member, inner, args)
+            }
           }
         })
       }
     })
-  }
-
-  /** Операция, которая писала, сбрасывает значения представлений, читавших тронутые ею коллекции. */
-  private forgetViews(collections: string[]) {
-    const touched = new Set(collections)
-
-    this.stamp += 1
-    touched.forEach((collection) => this.changedAt.set(collection, this.stamp))
-
-    for (const [key, cached] of this.viewCache) {
-      if (cached.reads.some((collection) => touched.has(collection))) {
-        this.viewCache.delete(key)
-      }
-    }
   }
 
   /**

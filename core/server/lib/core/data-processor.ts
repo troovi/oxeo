@@ -15,10 +15,14 @@ import { changesTracker } from './changes-tracker'
 import { styles, xRay } from '../utils/x-ray'
 import { DriverQuery, createQueryBuilder } from './helpers/query-builder'
 
-/** Запись в коллекцию: модель и id записи. */
+/** Состояние перед записью в коллекцию, доступное без дополнительного чтения. */
 export interface CollectionWrite {
   model: string
   id: IType
+  /** Исходная запись на момент вызова слушателя, при создании — null. Для хранения нужна копия. */
+  before?: object | null
+  /** Поля верхнего уровня при косвенном изменении связей, если запись не читалась. */
+  fields?: string[]
 }
 
 interface Options {
@@ -184,11 +188,15 @@ export class DataProcessor<T extends CollectionScheme> {
         }
 
         // без вышеуказанной проверки, патч мог бы быть неприменим к неправильно дискриминированной модели
-        queryBuilder.put('collections.update', {
-          model: ref.model,
-          id: refId,
-          patches: [{ type: 'push', items: [id], address: ref.modelHasManyProperty }]
-        })
+        queryBuilder.put(
+          'collections.update',
+          {
+            model: ref.model,
+            id: refId,
+            patches: [{ type: 'push', items: [id], address: ref.modelHasManyProperty }]
+          },
+          refTarget
+        )
 
         if (__DEV__) {
           xRay.print('ref:')({ address, type: ref.refType, refId })
@@ -198,19 +206,11 @@ export class DataProcessor<T extends CollectionScheme> {
       }
     }
 
-    if (__DEV__) {
-      xRay.print('QUERIES')(queryBuilder.build())
-    }
-
     return this.save(queryBuilder.build())
   }
 
   async remove(id: IType, model: string) {
     const queries = await this.getRemoveQueries({ id, model, isBase: true })
-
-    if (__DEV__) {
-      xRay.print('QUERIES')(queries)
-    }
 
     return this.save(queries)
   }
@@ -287,11 +287,11 @@ export class DataProcessor<T extends CollectionScheme> {
         throw new Error(`[internal]: invalid address ${path.join('.')}, map: ${JSON.stringify(map)}`)
       }
 
-      queryBuilder.put('collections.update', {
-        model,
-        id,
-        patches: [{ type: 'set', address: state.address, value: state.nextValue }]
-      })
+      queryBuilder.put(
+        'collections.update',
+        { model, id, patches: [{ type: 'set', address: state.address, value: state.nextValue }] },
+        data
+      )
 
       if (refs[state.address]) {
         relationsBuffer.push({ ...state, address: state.address })
@@ -398,10 +398,6 @@ export class DataProcessor<T extends CollectionScheme> {
           })
         })
       }
-    }
-
-    if (__DEV__) {
-      xRay.print('QUERIES')(queryBuilder.build())
     }
 
     return this.save(queryBuilder.build())
@@ -604,22 +600,22 @@ export class DataProcessor<T extends CollectionScheme> {
           }
         }
 
-        queryBuilder.put('collections.update', {
-          model: ref.model,
-          id: refId,
-          patches: [{ type: 'push', items: [id], address: ref.modelHasManyProperty }]
-        })
+        queryBuilder.put(
+          'collections.update',
+          {
+            model: ref.model,
+            id: refId,
+            patches: [{ type: 'push', items: [id], address: ref.modelHasManyProperty }]
+          },
+          refTarget
+        )
 
         continue
       }
     }
 
     // (4) замена записи целиком (выкидывает скалярные поля старой формы)
-    queryBuilder.put('collections.replace', { model, id, data: nextData })
-
-    if (__DEV__) {
-      xRay.print('QUERIES')(queryBuilder.build())
-    }
+    queryBuilder.put('collections.replace', { model, id, data: nextData }, data)
 
     return this.save(queryBuilder.build())
   }
@@ -670,7 +666,7 @@ export class DataProcessor<T extends CollectionScheme> {
     const queryBuilder = createQueryBuilder()
 
     // remove this model
-    queryBuilder.put('collections.remove', { model, id })
+    queryBuilder.put('collections.remove', { model, id }, data)
 
     const refs = this.getModelReferences(modeldata, data)
 
@@ -917,6 +913,10 @@ export class DataProcessor<T extends CollectionScheme> {
   }
 
   private async save(queries: DriverQuery[]) {
+    if (__DEV__) {
+      xRay.print('QUERIES')(queries.map(({ action, params }) => ({ action, params })))
+    }
+
     queries.forEach((query) => this.reportWrite(query))
 
     await Promise.all(
@@ -958,11 +958,18 @@ export class DataProcessor<T extends CollectionScheme> {
   }
 
   /** Запись коллекции — слушателю `DataSource.subscribeWrites`; строки таблиц связей не сообщаются. */
-  private reportWrite({ action, params }: DriverQuery) {
+  private reportWrite({ action, params, before }: DriverQuery) {
     if (action === 'collections.create') {
-      const { identifier } = this.dataScheme.models[params.model].scheme
+      const id = this.getModelId(this.dataScheme.models[params.model], params.data)
 
-      this.onWrite({ model: params.model, id: params.data[identifier.propertyKey as keyof object] })
+      this.onWrite({ model: params.model, id, before: null })
+      return
+    }
+
+    if (action === 'collections.update' && !before) {
+      const fields = new Set(params.patches.map(({ address }) => address.split('.')[0]))
+
+      this.onWrite({ model: params.model, id: params.id, fields: [...fields] })
       return
     }
 
@@ -971,7 +978,7 @@ export class DataProcessor<T extends CollectionScheme> {
       action === 'collections.update' ||
       action === 'collections.replace'
     ) {
-      this.onWrite({ model: params.model, id: params.id })
+      this.onWrite({ model: params.model, id: params.id, before })
     }
   }
 }

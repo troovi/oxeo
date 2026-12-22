@@ -221,7 +221,7 @@ describe('окна find и представления', () => {
 
     expect(first.records).toEqual([])
     expect(first.results).toEqual([
-      { value: [{ key: { status: 'draft' }, count: 3 }], reads: ['note'] }
+      { value: [{ key: { status: 'draft' }, count: 3 }], reads: ['note'], viewId: expect.any(Number) }
     ])
 
     await runtime.run({ domain: 'notes', method: 'publish', params: { noteId: 1 } }, null)
@@ -233,7 +233,8 @@ describe('окна find и представления', () => {
           { key: { status: 'draft' }, count: 2 },
           { key: { status: 'published' }, count: 1 }
         ]),
-        reads: ['note']
+        reads: ['note'],
+        viewId: expect.any(Number)
       }
     ])
   })
@@ -285,7 +286,11 @@ describe('окна find и представления', () => {
     const first = await runtime.query({ queries: [summary] }, 'автор')
 
     expect(first.results).toEqual([
-      { value: { author: 'Аня', drafts: 3, published: 0, viewer: 'автор' }, reads: ['note', 'author'] }
+      {
+        value: { author: 'Аня', drafts: 3, published: 0, viewer: 'автор' },
+        reads: ['note', 'author'],
+        viewId: expect.any(Number)
+      }
     ])
     expect(first.records).toEqual([])
 

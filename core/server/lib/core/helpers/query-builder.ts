@@ -1,10 +1,5 @@
 import { IType } from '@oxeo/scheme'
-import {
-  CollectionDriverParams,
-  RelationRecord,
-  TableRelationSlice,
-  UpdatePatch
-} from '../types/driver.types'
+import { CollectionDriverParams, RelationRecord, TableRelationSlice } from '../types/driver.types'
 
 export interface DriverQueries {
   // models
@@ -18,35 +13,41 @@ export interface DriverQueries {
   'table.createRecord': RelationRecord
 }
 
-export type DriverQueryMap = { [K in keyof DriverQueries]: { action: K; params: DriverQueries[K] } }
+/** Исходная запись нужна только слушателям. Драйвер получает отдельно params. */
+export type DriverQueryMap = {
+  [K in keyof DriverQueries]: { action: K; params: DriverQueries[K]; before?: object }
+}
 export type DriverQuery = DriverQueryMap[keyof DriverQueries]
 
 export const createQueryBuilder = () => {
   const queriesStore: DriverQuery[] = []
-  const patchesStore: { [model: string]: Map<IType, UpdatePatch[]> } = {}
+  const updates: { [model: string]: Map<IType, DriverQueryMap['collections.update']> } = {}
 
-  const setPatch = ({ model, id, patches }: CollectionDriverParams.Update) => {
-    if (!patchesStore[model]) {
-      patchesStore[model] = new Map()
+  const append = (query: DriverQuery) => {
+    if (query.action !== 'collections.update') {
+      queriesStore.push(query)
+      return
     }
 
-    if (!patchesStore[model].has(id)) {
-      patchesStore[model].set(id, [])
+    const { model, id, patches } = query.params
+    updates[model] ??= new Map()
+    const previous = updates[model].get(id)
+
+    if (previous) {
+      previous.params.patches.push(...patches)
+      previous.before ??= query.before
+      return
     }
 
-    patchesStore[model].get(id)!.push(...patches)
+    updates[model].set(id, query)
   }
 
   const getStore = (): DriverQuery[] => {
     const items = [...queriesStore]
 
-    for (const model in patchesStore) {
-      for (const id of patchesStore[model].keys()) {
-        // id может быть string, а может быть number, но мы возвращаем его как string
-        items.push({
-          action: 'collections.update',
-          params: { model, id, patches: patchesStore[model].get(id) ?? [] }
-        })
+    for (const byId of Object.values(updates)) {
+      for (const query of byId.values()) {
+        items.push(query)
       }
     }
 
@@ -54,13 +55,8 @@ export const createQueryBuilder = () => {
   }
 
   return {
-    put<T extends keyof DriverQueries>(action: T, params: DriverQueries[T]) {
-      if (action === 'collections.update') {
-        setPatch(params as DriverQueries['collections.update'])
-        return
-      }
-
-      queriesStore.push({ action, params } as DriverQuery)
+    put<T extends keyof DriverQueries>(action: T, params: DriverQueries[T], before?: object) {
+      append({ action, params, before } as DriverQuery)
     },
     build: (options: { optimize?: boolean } = {}): DriverQuery[] => {
       if (options.optimize) {
@@ -83,13 +79,7 @@ export const createQueryBuilder = () => {
       return getStore()
     },
     merge: (queries: DriverQuery[]) => {
-      queries.forEach((query) => {
-        if (query.action === 'collections.update') {
-          setPatch(query.params)
-        } else {
-          queriesStore.push(query)
-        }
-      })
+      queries.forEach(append)
     }
   }
 }

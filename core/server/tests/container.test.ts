@@ -275,7 +275,7 @@ describe('методы без схемы', () => {
     })
 
     expect(answer.results).toEqual([
-      { value: 0, reads: [] },
+      { value: 0, reads: [], viewId: expect.any(Number) },
       { error: { code: 'notFound', message: 'View loose.count not found' } }
     ])
   })

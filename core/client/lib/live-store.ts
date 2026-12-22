@@ -36,8 +36,8 @@ export interface ClientOptions {
   /** Паузы перед повторами неудавшегося пакета, мс: сколько пауз — столько повторов. */
   retries?: number[]
   /**
-   * Задержка перезапроса после изменений, мс: счётчиков и представлений по тронутым коллекциям, окон `find`, которые
-   * событие не может поправить на месте. События подряд дают один пакет перезапроса.
+   * Задержка перезапроса после изменений, мс. Счётчики, устаревшие представления и окна `find`, которые событие
+   * не может поправить на месте, уходят одним пакетом.
    */
   refreshDelay?: number
   /** Клиент забыл всё и начинает заново: команда сервера, смена эпохи, разрыв ревизий. */
@@ -81,13 +81,12 @@ interface CountEntry {
   value: number
 }
 
-interface ViewEntry {
+interface ViewEntry extends QueryResults.Value {
   query: Queries.View
-  value: unknown
+  /** Отставшее событие, включая сброс всех представлений, ответ уже учёл. */
+  revision: number
   /** Пока идёт фоновое обновление, подписчики продолжают видеть прежнее значение. */
   isStale: boolean
-  /** Коллекции, которые представление читало на сервере: их изменения перезапрашивают значение. */
-  reads: string[]
 }
 
 /** Запросы, которые уйдут одним пакетом в конце такта; `done` — его итог. */
@@ -143,6 +142,13 @@ interface ApplyVersionParams {
   revision: number
   change: ClientChange
   /** Ключи запросов, чей состав пересчитать; без них — всех живых `find`. */
+  keys?: Set<string>
+}
+
+interface ApplyChangesParams {
+  event: DomainEvent
+  change: ClientChange
+  /** При повторе из журнала обновляются только запросы пакета. */
   keys?: Set<string>
 }
 
@@ -527,6 +533,11 @@ export class LiveStore {
         return
       }
 
+      if (isTracked && query.kind === 'view') {
+        // Пока шёл ответ, прежнее значение могло ещё раз попасть в очередь. Новый номер проверит replay.
+        this.stale.delete(keyOf(query))
+      }
+
       this.applyResult({ query, result, change, revision })
     })
 
@@ -538,35 +549,17 @@ export class LiveStore {
   }
 
   /**
-   * События новее ответа, пришедшие, пока пакет был в пути, — заново к его запросам: версии записей кладутся по тем же
-   * правилам, что у события, состав `find` пакета пересчитывается, его счётчики и представления, чьи коллекции событие
-   * тронуло, устаревают.
+   * События новее ответа применяются к запросам пакета заново. Для представлений важен номер в самом ответе,
+   * даже если при получении события клиент ещё не знал этого номера.
    */
   private replay({ batch, revision, change }: ReplayParams) {
     const keys = new Set(batch.queries.map(keyOf))
     const events = this.journal.filter((event) => event.revision > revision)
-    const touched = new Set<string>()
 
     events.sort((a, b) => a.revision - b.revision)
 
     for (const event of events) {
-      for (const version of event.changes) {
-        this.applyVersion({ version, revision: event.revision, change, keys })
-        touched.add(version.collection)
-      }
-    }
-
-    for (const key of keys) {
-      const count = this.counts.get(key)
-      const view = this.views.get(key)
-
-      if (count && touched.has(count.query.collection) && !this.complete.has(count.query.collection)) {
-        this.markStale(key, count.query)
-      }
-
-      if (view && view.reads.some((collection) => touched.has(collection))) {
-        this.invalidateView(key, change)
-      }
+      this.applyChanges({ event, change, keys })
     }
   }
 
@@ -630,6 +623,8 @@ export class LiveStore {
     if (query.kind === 'view' && 'value' in result) {
       this.views.set(key, {
         query,
+        revision,
+        viewId: result.viewId,
         value: freezeInDev(result.value),
         reads: result.reads,
         isStale: false
@@ -676,9 +671,7 @@ export class LiveStore {
   }
 
   /**
-   * Применение события: каждая версия — по правилам `applyVersion`; счётчики и представления тронутых коллекций
-   * перезапрашиваются с задержкой. Пока пакеты в пути, событие ложится в журнал: ответ, снятый раньше него, применит его
-   * к своим запросам заново.
+   * Пока пакеты в пути, событие попадает в журнал. Ответ, снятый раньше него, применит его к своим запросам заново.
    */
   private applyEvent(event: DomainEvent) {
     const change = emptyChange()
@@ -687,12 +680,49 @@ export class LiveStore {
       this.journal.push(event)
     }
 
+    this.applyChanges({ event, change })
+    this.notify(change)
+  }
+
+  /** Счётчики и представления проверяются один раз на всё событие, в том числе на событие без записей. */
+  private applyChanges({ event, change, keys }: ApplyChangesParams) {
+    const touched = new Set<string>()
+
     for (const version of event.changes) {
-      this.applyVersion({ version, revision: event.revision, change })
-      this.markCollectionStale(version.collection, change)
+      this.applyVersion({ version, revision: event.revision, change, keys })
+      touched.add(version.collection)
     }
 
-    this.notify(change)
+    for (const key of keys ?? this.counts.keys()) {
+      const count = this.counts.get(key)
+
+      if (count && touched.has(count.query.collection) && !this.complete.has(count.query.collection)) {
+        this.markStale(key, count.query)
+      }
+    }
+
+    if (this.views.size === 0) {
+      return
+    }
+
+    // null сбрасывает все представления, пустой список сохраняет все известные серверу значения.
+    const invalidated = event.invalidatedViews && new Set(event.invalidatedViews)
+
+    for (const key of keys ?? this.views.keys()) {
+      const view = this.views.get(key)
+
+      if (!view || view.revision >= event.revision) {
+        continue
+      }
+
+      const { viewId, reads } = view
+      const isInvalidated = invalidated === null || (viewId !== undefined && invalidated?.has(viewId))
+      const checkReads = invalidated === undefined || viewId === undefined
+
+      if (isInvalidated || (checkReads && reads.some((collection) => touched.has(collection)))) {
+        this.invalidateView(key, change)
+      }
+    }
   }
 
   /**
@@ -813,7 +843,18 @@ export class LiveStore {
    * запрос), кладутся отдельно.
    */
   async call(operation: DomainCall) {
+    const { generation } = this
     const event = await this.transport.call(operation)
+
+    // Номера значений принадлежат запуску сервера. Ответ прежнего запуска мог задержаться до пересинхронизации.
+    if (generation !== this.generation && event.epoch !== this.epoch) {
+      return event.result
+    }
+
+    if (!this.adoptEpoch(event.epoch)) {
+      this.resync('epoch')
+      return event.result
+    }
 
     if (event.revision > this.revision) {
       this.applyEvent(event)
@@ -865,26 +906,6 @@ export class LiveStore {
   }
 
   /**
-   * Коллекция изменилась: устарели её счётчики (у коллекции целиком они считаются на месте) и представления, которые её
-   * читали.
-   */
-  private markCollectionStale(collection: string, change: ClientChange) {
-    if (!this.complete.has(collection)) {
-      this.counts.forEach((entry, key) => {
-        if (entry.query.collection === collection) {
-          this.markStale(key, entry.query)
-        }
-      })
-    }
-
-    this.views.forEach((entry, key) => {
-      if (entry.reads.includes(collection)) {
-        this.invalidateView(key, change)
-      }
-    })
-  }
-
-  /**
    * Без подписчиков следующее чтение дождётся свежего ответа. Изменение видит и проход до фиксации,
    * и прежняя версия привязки, которая подписывается только на общие изменения.
    */
@@ -897,6 +918,8 @@ export class LiveStore {
 
     const entry = this.views.get(key)!
 
+    // Сервер сбросил этот номер один раз. После отказа обновления повтор возможен по изменению коллекций.
+    entry.viewId = undefined
     entry.isStale = true
     this.markStale(key, entry.query)
   }

@@ -330,6 +330,169 @@ const event = (revision: number, changes: RecordVersion[], epoch = 'e1'): Domain
   changes
 })
 
+describe('номера значений представлений', () => {
+  const answer = (revision: number, ...results: QueryAnswer['results']): QueryAnswer => {
+    return { epoch: 'e1', revision, records: [], results }
+  }
+
+  const value = (viewId?: number) => {
+    return { viewId, reads: ['note'], value: { drafts: viewId ?? 100 } }
+  }
+
+  const summary = (authorId: number): Query => {
+    return { kind: 'view', view: 'notes', method: 'summary', params: { authorId } }
+  }
+
+  /** События из опережающего потока отдаются в момент отправки следующего пакета. */
+  const connect = (...answers: QueryAnswer[]) => {
+    const batches: Query[][] = []
+    const stream: DomainEvent[] = []
+    const calls: (DomainEvent | Promise<DomainEvent>)[] = []
+    const client = createClient<Scheme, typeof domains, typeof views>({
+      transport: {
+        query: async ({ queries }): Promise<QueryAnswer> => {
+          batches.push(queries)
+          stream.splice(0).forEach(client.push)
+          return answers.shift()!
+        },
+        call: async () => calls.shift()!
+      },
+      retries: [],
+      refreshDelay: 0
+    })
+
+    const drafts = (authorId: number) => {
+      return peek(client, (_, views) => views.notes.summary({ authorId }).drafts)
+    }
+
+    const subscribe = (...authors: number[]) => {
+      const tracker = client.createTracker()
+      const unsubscribe = tracker.subscribeViews()
+      const pass = tracker.run((_, views) =>
+        authors.map((authorId) => views.notes.summary({ authorId }))
+      )
+
+      tracker.commit(pass.trace)
+      return unsubscribe
+    }
+
+    return { client, batches, stream, calls, drafts, subscribe }
+  }
+
+  it('одна коллекция у нескольких сводок, обновляются только подписанные из списка сброса', async () => {
+    const { client, batches, drafts, subscribe } = connect(
+      answer(0, value(10), value(20), value(30)),
+      answer(1, value(11))
+    )
+
+    await client.request([summary(1), summary(2), summary(3)])
+    const unsubscribe = subscribe(1, 2)
+
+    client.push({ ...event(1, [note(1, 'a'), note(2, 'б')]), invalidatedViews: [10, 30] })
+    expect(drafts(1)).toBe(10)
+    expect(drafts(2)).toBe(20)
+    expect(drafts(3)).toBeUndefined()
+    await tick()
+    expect(drafts(1)).toBe(11)
+    expect(batches[1]).toEqual([summary(1)])
+
+    client.push({ ...event(2, [note(1, 'в')]), invalidatedViews: [] })
+    client.push({ ...event(3, [note(2, 'г')]), invalidatedViews: [10] })
+    await tick()
+    expect(batches).toHaveLength(2)
+    unsubscribe()
+  })
+
+  it('ответ без номера и событие без списка сброса используют прочитанные коллекции', async () => {
+    const { client, drafts } = connect(
+      answer(0, value(0), value(), { value: { drafts: 3 }, reads: [] })
+    )
+
+    await client.request([summary(1), summary(2), summary(3)])
+    client.push({ ...event(1, [note(1, 'a')]), invalidatedViews: [] })
+    expect(drafts(1)).toBe(0)
+    expect(drafts(2)).toBeUndefined()
+    client.push(event(2, [note(1, 'б')]))
+    expect(drafts(1)).toBeUndefined()
+    expect(drafts(3)).toBe(3)
+    client.push({ ...event(3, []), invalidatedViews: null })
+    expect(drafts(3)).toBeUndefined()
+  })
+
+  it('события в пути сверяются с номерами из ответа, включая номер с пустыми reads', async () => {
+    const { client, stream, drafts } = connect(
+      answer(0, value(10), { ...value(20), reads: [] }, value())
+    )
+
+    stream.push({ ...event(1, [note(1, 'a')]), invalidatedViews: [] })
+    stream.push({ ...event(2, []), invalidatedViews: [20] })
+    await client.request([summary(1), summary(2), summary(3)])
+    expect(drafts(1)).toBe(10)
+    expect(drafts(2)).toBeUndefined()
+    expect(drafts(3)).toBeUndefined()
+  })
+
+  it('свой вызов сбрасывает всё при смене дня, его повтор в потоке уже учтён ответом', async () => {
+    const { client, calls, drafts } = connect(answer(0, value(10)), answer(1, value(11)))
+    const reset = { ...event(1, []), invalidatedViews: null }
+
+    await client.request([summary(1)])
+    calls.push(reset)
+    await client.DomainsAPI.notes.publish({ noteId: 1 })
+    expect(drafts(1)).toBeUndefined()
+    await client.request([summary(1)])
+    client.push(reset)
+    expect(drafts(1)).toBe(11)
+  })
+
+  it('запоздалый ответ операции не сбрасывает тот же номер нового запуска', async () => {
+    const current = { ...answer(0, value(10)), epoch: 'e2' }
+    const { client, calls, drafts } = connect(answer(1, value(10)), current)
+    const pending: ((event: DomainEvent) => void)[] = []
+
+    await client.request([summary(1)])
+    calls.push(new Promise((resolve) => pending.push(resolve)))
+
+    const call = client.DomainsAPI.notes.publish({ noteId: 1 })
+
+    client.resync('новый запуск')
+    await client.request([summary(1)])
+    pending[0]({ ...event(2, []), invalidatedViews: [10] })
+    await call
+    expect(drafts(1)).toBe(10)
+    client.push({ ...event(1, [], 'e2'), invalidatedViews: [10] })
+    expect(drafts(1)).toBeUndefined()
+  })
+
+  it('ответ операции другой эпохи сбрасывает кэш, даже если у события меньше ревизия', async () => {
+    const { client, calls, drafts } = connect(answer(10, value(1)))
+
+    await client.request([summary(1)])
+    calls.push({ ...event(1, [], 'e2'), invalidatedViews: [] })
+    await client.DomainsAPI.notes.publish({ noteId: 1 })
+    expect(drafts(1)).toBeUndefined()
+  })
+
+  it('после отказа фонового обновления прежний номер уже сброшен, повтор идёт по коллекции', async () => {
+    const { client, drafts, subscribe } = connect(
+      answer(0, value(10)),
+      answer(1, { error: { code: 'internal', message: 'нет ответа' } }),
+      answer(2, value(11))
+    )
+
+    await client.request([summary(1)])
+    const unsubscribe = subscribe(1)
+
+    client.push({ ...event(1, []), invalidatedViews: [10] })
+    await tick()
+    expect(drafts(1)).toBe(10)
+    client.push({ ...event(2, [note(1, 'a')]), invalidatedViews: [] })
+    await tick()
+    expect(drafts(1)).toBe(11)
+    unsubscribe()
+  })
+})
+
 describe('пересинхронизация и пакеты в полёте', () => {
   const notes: Query = { kind: 'find', collection: 'note', where: null }
 
@@ -682,6 +845,23 @@ describe('окна find и представления', () => {
     expect(queries).toHaveLength(2)
     expect(changes.some((change) => tracker.isAffected(change))).toBe(true)
     unsubscribe()
+  })
+
+  it('публикация заметки через рантайм сохраняет сводку другого автора', async () => {
+    const fixture = createRuntime()
+    const { client, queries } = connectClient(fixture)
+
+    await seed(fixture, [30])
+    await fixture.runtime.run({ domain: 'notes', method: 'addAuthor', params: { name: 'Борис' } }, null)
+    await client.read((_, views) => [1, 2].map((authorId) => views.notes.summary({ authorId })))
+    await client.DomainsAPI.notes.publish({ noteId: 1 })
+
+    expect(peek(client, (_, views) => views.notes.summary({ authorId: 1 }))).toBeUndefined()
+    expect(peek(client, (_, views) => views.notes.summary({ authorId: 2 }))).toMatchObject({
+      author: 'Борис',
+      drafts: 0
+    })
+    expect(queries).toHaveLength(1)
   })
 
   it('разовое чтение сохраняется до изменения, затем следующий читатель ждёт свежего значения', async () => {
