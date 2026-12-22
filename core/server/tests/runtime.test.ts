@@ -212,6 +212,42 @@ describe('окна find и представления', () => {
     }
   }
 
+  it('groupCount в представлении учитывает чтение и обновляет группы после записи', async () => {
+    const { runtime } = createRuntime()
+    const query = { kind: 'view', view: 'notes', method: 'byStatus', params: { authorId: 1 } } as const
+
+    await seed(runtime)
+    const first = await runtime.query({ queries: [query] })
+
+    expect(first.records).toEqual([])
+    expect(first.results).toEqual([
+      { value: [{ key: { status: 'draft' }, count: 3 }], reads: ['note'] }
+    ])
+
+    await runtime.run({ domain: 'notes', method: 'publish', params: { noteId: 1 } }, null)
+    const next = await runtime.query({ queries: [query] })
+
+    expect(next.results).toEqual([
+      {
+        value: expect.arrayContaining([
+          { key: { status: 'draft' }, count: 2 },
+          { key: { status: 'published' }, count: 1 }
+        ]),
+        reads: ['note']
+      }
+    ])
+  })
+
+  it('groupCount проверяет имена полей до обращения к драйверу', async () => {
+    const { note } = source().collections
+
+    // @ts-expect-error В группе нужно хотя бы одно поле.
+    await expect(note.groupCount({ by: [] })).rejects.toThrow('distinct fields')
+    await expect(note.groupCount({ by: ['status', 'status'] })).rejects.toThrow('distinct fields')
+    // @ts-expect-error Разрешены только поля модели.
+    await expect(note.groupCount({ by: ['unknown'] })).rejects.toThrow('Invalid group field')
+  })
+
   it('find с порядком и пределом: окно в порядке поля, предел без порядка — по id', async () => {
     const { runtime } = createRuntime()
 

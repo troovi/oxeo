@@ -2,7 +2,7 @@ import { caseAAA } from './basic/creating'
 import { caseAAB } from './basic/creating-empty-json'
 import { caseDWO } from './basic/creating-discriminated'
 import { caseFIX, caseJRO, caseKRO } from './basic/error-model-not-exists'
-import { caseFIA, caseFIB, caseFIC } from './basic/find-methods'
+import { caseFIA, caseFIB, caseFIC, caseFID } from './basic/find-methods'
 import { caseVIA } from './basic/update'
 import { caseXNI } from './basic/update-discriminated'
 import { caseCDA } from './basic/change-discriminator/success'
@@ -64,6 +64,7 @@ export const cases = [
   caseFIA,
   caseFIB,
   caseFIC,
+  caseFID,
   caseXNI,
   caseVIA,
   // basic/change-discriminator
@@ -138,6 +139,7 @@ export {
   caseFIA,
   caseFIB,
   caseFIC,
+  caseFID,
   caseXNI,
   caseVIA,
   // basic/change-discriminator

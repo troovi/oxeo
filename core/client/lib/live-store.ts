@@ -52,6 +52,8 @@ export interface ClientOptions {
 export interface RequestOptions {
   /** Отказ получит тот, кто ждёт промис: `onReadError` не нужен. */
   isQuiet?: boolean
+  /** Не отправлять представления, если до отправки от них отписались все компоненты. */
+  subscribedViewsOnly?: boolean
 }
 
 /** Сервер отказал запросу: коллекции нет, параметры не прошли схему, представление упало. */
@@ -82,6 +84,8 @@ interface CountEntry {
 interface ViewEntry {
   query: Queries.View
   value: unknown
+  /** Пока идёт фоновое обновление, подписчики продолжают видеть прежнее значение. */
+  isStale: boolean
   /** Коллекции, которые представление читало на сервере: их изменения перезапрашивают значение. */
   reads: string[]
 }
@@ -89,6 +93,8 @@ interface ViewEntry {
 /** Запросы, которые уйдут одним пакетом в конце такта; `done` — его итог. */
 interface NextBatch {
   queries: Map<string, Query>
+  /** Представления, которых ждут только подписчики. Разовое чтение запрашивает их и без подписки. */
+  subscribedViews: Set<string>
   /** В пакете есть чтения компонентов: его отказ уйдёт в `onReadError`. */
   isReported: boolean
   done: Promise<void>
@@ -184,6 +190,8 @@ export class LiveStore {
   private finds = new Map<string, FindEntry>()
   private counts = new Map<string, CountEntry>()
   private views = new Map<string, ViewEntry>()
+  /** Сколько смонтированных компонентов читают каждое представление с этими параметрами. */
+  private viewSubscriptions = new Map<string, number>()
   /** Запросы, загрузка которых не удалась: пакет — после повторов, запрос — отказом сервера; значение — ошибка. */
   private failures = new Map<string, Error>()
   private listeners = new Set<(change: ClientChange) => void>()
@@ -194,7 +202,7 @@ export class LiveStore {
 
   private nextBatch: NextBatch | null = null
   /** Запросы в пути, отправленные и ещё нет: повторная потребность ждёт их, а не шлёт снова. */
-  private inflight = new Map<string, Promise<void>>()
+  private inflight = new Map<string, NextBatch>()
   /** Номер состояния: растёт с каждой пересинхронизацией, ответ на пакет прежнего состояния не кладётся. */
   private generation = 0
   /** Покрытые запросы, чьё значение устарело: уйдут одним пакетом перезапроса после задержки. */
@@ -353,34 +361,49 @@ export class LiveStore {
    * ради отказа: изменение несёт его среди запросов.
    */
   private watch(tracker: Tracker, query: Query) {
-    tracker.queries.add(keyOf(query))
+    const key = keyOf(query)
+
+    tracker.queries.add(key)
+
+    if (query.kind === 'view') {
+      tracker.watchView(key)
+      return
+    }
 
     if (query.kind === 'get') {
       tracker.fieldsOf(`${query.collection}:${query.ids[0]}`)
       return
     }
 
-    if (query.kind !== 'view') {
-      tracker.collections.add(query.collection)
-    }
+    tracker.collections.add(query.collection)
   }
 
   // loading
 
   /** Загрузить запросы: промис разрешается, когда все покрыты, и отклоняется, если пакет не удался после повторов. */
-  async request(queries: Query[], { isQuiet = false }: RequestOptions = {}) {
+  async request(queries: Query[], options: RequestOptions = {}) {
+    const { isQuiet = false, subscribedViewsOnly = false } = options
     const promises = queries.map((query) => {
       const key = keyOf(query)
       const current = this.inflight.get(key)
 
       if (current) {
-        return current
+        if (!subscribedViewsOnly) {
+          current.subscribedViews.delete(key)
+        }
+
+        return current.done
       }
 
       this.nextBatch ??= this.createBatch()
       this.nextBatch.queries.set(key, query)
       this.nextBatch.isReported ||= !isQuiet
-      this.inflight.set(key, this.nextBatch.done)
+
+      if (subscribedViewsOnly && query.kind === 'view') {
+        this.nextBatch.subscribedViews.add(key)
+      }
+
+      this.inflight.set(key, this.nextBatch)
 
       return this.nextBatch.done
     })
@@ -388,11 +411,11 @@ export class LiveStore {
     await Promise.all(promises)
   }
 
-  /** Новый пакет: копит запросы до конца такта, затем уходит. */
-  private createBatch() {
-    const tick = new Promise((resolve) => setTimeout(resolve, 0))
+  /** Обычный пакет копит запросы до конца такта. Для фонового задержка уже прошла. */
+  private createBatch(tick = new Promise<void>((resolve) => setTimeout(resolve, 0))) {
     const batch: NextBatch = {
       queries: new Map(),
+      subscribedViews: new Set(),
       isReported: false,
       done: tick.then(() => this.flush(batch))
     }
@@ -410,16 +433,16 @@ export class LiveStore {
    * того состояния, в котором он ушёл: у нового состояния они свои. Отказ пакета — отказ всех его запросов; отказ
    * запроса сервером ставит ответ (`applyAnswer`). Итог с отказом уходит в `onReadError` один раз на пакет.
    */
-  private async flush({ queries, isReported }: NextBatch) {
+  private async flush(next: NextBatch) {
+    const { queries, isReported } = next
     const keys = [...queries.keys()]
-    const batch: QueryBatch = { queries: mergeGets([...queries.values()]) }
     const { inflight, failures } = this
 
     this.nextBatch = null
     keys.forEach((key) => failures.delete(key))
 
     try {
-      await this.send(batch, queries)
+      await this.send(next)
     } catch (error) {
       keys.forEach((key) => failures.set(key, error as Error))
       throw error
@@ -438,17 +461,30 @@ export class LiveStore {
    * Пакет на сервер с повторами и ответ в хранилище. Пока пакет шёл, клиент мог забыть всё: такой ответ снят с прежнего
    * состояния и не кладётся, а его отказ уже никому не нужен. Пока пакет в пути, события копятся в журнале.
    */
-  private async send(batch: QueryBatch, origins: Map<string, Query> = new Map()) {
+  private async send({ queries: origins, subscribedViews }: NextBatch) {
     const { generation, batches } = this
     const ticket: BatchTicket = { revision: this.revision }
 
     batches.add(ticket)
 
     try {
-      const answer = await withRetries(() => this.transport.query(batch), this.retries)
+      const response = await withRetries(async () => {
+        const wanted = [...origins].filter(([key]) => {
+          return !subscribedViews.has(key) || this.viewSubscriptions.has(key)
+        })
 
-      if (generation === this.generation) {
-        this.applyAnswer({ batch, answer, origins })
+        if (wanted.length === 0 || generation !== this.generation) {
+          return null
+        }
+
+        const batch = { queries: mergeGets(wanted.map(([, query]) => query)) }
+        const answer = await this.transport.query(batch)
+
+        return { batch, answer, origins }
+      }, this.retries)
+
+      if (response && generation === this.generation) {
+        this.applyAnswer(response)
       }
     } catch (error) {
       if (generation === this.generation) {
@@ -529,7 +565,7 @@ export class LiveStore {
       }
 
       if (view && view.reads.some((collection) => touched.has(collection))) {
-        this.markStale(key, view.query)
+        this.invalidateView(key, change)
       }
     }
   }
@@ -592,7 +628,12 @@ export class LiveStore {
     }
 
     if (query.kind === 'view' && 'value' in result) {
-      this.views.set(key, { query, value: freezeInDev(result.value), reads: result.reads })
+      this.views.set(key, {
+        query,
+        value: freezeInDev(result.value),
+        reads: result.reads,
+        isStale: false
+      })
       change.queries.add(key)
       return
     }
@@ -648,7 +689,7 @@ export class LiveStore {
 
     for (const version of event.changes) {
       this.applyVersion({ version, revision: event.revision, change })
-      this.markCollectionStale(version.collection)
+      this.markCollectionStale(version.collection, change)
     }
 
     this.notify(change)
@@ -792,11 +833,42 @@ export class LiveStore {
 
   // refresh
 
+  /** Смена зафиксированного прохода, начало или конец подписки. Во время пересинхронизации подписки живы. */
+  updateViewSubscriptions(prev?: Set<string>, next?: Set<string>) {
+    prev?.forEach((key) => {
+      if (next?.has(key)) {
+        return
+      }
+
+      const count = this.viewSubscriptions.get(key)!
+
+      if (count > 1) {
+        this.viewSubscriptions.set(key, count - 1)
+        return
+      }
+
+      this.viewSubscriptions.delete(key)
+
+      if (this.views.get(key)?.isStale) {
+        this.views.delete(key)
+        this.stale.delete(key)
+        // Другой компонент мог уже прочитать старое значение в том же рендере.
+        this.changes += 1
+      }
+    })
+
+    next?.forEach((key) => {
+      if (!prev?.has(key)) {
+        this.viewSubscriptions.set(key, (this.viewSubscriptions.get(key) ?? 0) + 1)
+      }
+    })
+  }
+
   /**
    * Коллекция изменилась: устарели её счётчики (у коллекции целиком они считаются на месте) и представления, которые её
    * читали.
    */
-  private markCollectionStale(collection: string) {
+  private markCollectionStale(collection: string, change: ClientChange) {
     if (!this.complete.has(collection)) {
       this.counts.forEach((entry, key) => {
         if (entry.query.collection === collection) {
@@ -807,9 +879,26 @@ export class LiveStore {
 
     this.views.forEach((entry, key) => {
       if (entry.reads.includes(collection)) {
-        this.markStale(key, entry.query)
+        this.invalidateView(key, change)
       }
     })
+  }
+
+  /**
+   * Без подписчиков следующее чтение дождётся свежего ответа. Изменение видит и проход до фиксации,
+   * и прежняя версия привязки, которая подписывается только на общие изменения.
+   */
+  private invalidateView(key: string, change: ClientChange) {
+    if (!this.viewSubscriptions.has(key)) {
+      this.views.delete(key)
+      change.queries.add(key)
+      return
+    }
+
+    const entry = this.views.get(key)!
+
+    entry.isStale = true
+    this.markStale(key, entry.query)
   }
 
   /** Запрос устарел: перезапрос уйдёт пакетом после задержки, вместе с другими устаревшими. */
@@ -825,8 +914,14 @@ export class LiveStore {
     this.stale.clear()
     this.staleTimer = null
 
+    if (queries.length === 0) {
+      return
+    }
+
+    this.nextBatch ??= this.createBatch(Promise.resolve())
+
     try {
-      await this.send({ queries })
+      await this.request(queries, { isQuiet: true, subscribedViewsOnly: true })
     } catch {
       // прежнее значение остаётся до следующего изменения
     }

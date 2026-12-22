@@ -219,6 +219,11 @@ export class NotesView {
     }
   }
 
+  @Params(schemaOf(NoteEntity).pick({ authorId: true }))
+  async byStatus(params: { authorId: number }) {
+    return this.collections.note.groupCount({ by: ['status'], where: { authorId: params.authorId } })
+  }
+
   /** Представление не пишет, и сервис в нём тоже: запись — отказ. */
   @Params(schemaOf(NoteEntity).pick({ noteId: true }))
   async broken(params: { noteId: number }) {

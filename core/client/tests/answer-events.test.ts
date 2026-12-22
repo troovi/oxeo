@@ -62,7 +62,7 @@ const connectHeld = (fixture: ReturnType<typeof createRuntime>) => {
     await tick()
   }
 
-  return { client, answered, release }
+  return { client, answered, release, held }
 }
 
 /** Автор и заметки с временем создания по списку. */
@@ -252,8 +252,12 @@ describe('событие обогнало ответ пакета', () => {
     const fixture = createRuntime()
     const { client, answered, release } = connectHeld(fixture)
     const summary = { kind: 'view', view: 'notes', method: 'summary', params: { authorId: 1 } } as const
+    const tracker = client.createTracker()
+    const unsubscribe = tracker.subscribeViews()
 
     await seed(fixture, [10, 20])
+
+    tracker.commit(tracker.run((_, values) => values.notes.summary({ authorId: 1 })).trace)
 
     const request = client.request([summary])
 
@@ -268,6 +272,58 @@ describe('событие обогнало ответ пакета', () => {
       drafts: 1,
       published: 1
     })
+    unsubscribe()
+  })
+
+  it('закрытие во время фонового запроса отменяет дальнейшее обновление, а следующее чтение ждёт ответ', async () => {
+    const fixture = createRuntime()
+    const { client, answered, release, held } = connectHeld(fixture)
+    const tracker = client.createTracker()
+    const unsubscribe = tracker.subscribeViews()
+    const summary = () => {
+      return client.read((_, values) => values.notes.summary({ authorId: 1 }))
+    }
+
+    await seed(fixture, [10, 20])
+
+    const first = summary()
+
+    await answered()
+    await release()
+    await first
+    tracker.commit(tracker.run((_, values) => values.notes.summary({ authorId: 1 })).trace)
+
+    await publish(fixture, 1)
+    await answered()
+    unsubscribe()
+    await publish(fixture, 2)
+    await release()
+    await tick(20)
+    expect(held).toHaveLength(0)
+    expect(peek(client, (_, values) => values.notes.summary({ authorId: 1 }))).toBeUndefined()
+
+    const next = summary()
+
+    await answered()
+    await release()
+    expect(await next).toMatchObject({ drafts: 0, published: 2 })
+  })
+
+  it('разовое чтение ждёт нового ответа, если изменение обогнало первый', async () => {
+    const fixture = createRuntime()
+    const { client, answered, release } = connectHeld(fixture)
+
+    await seed(fixture, [10, 20])
+
+    const read = client.read((_, values) => values.notes.summary({ authorId: 1 }))
+
+    await answered()
+    await publish(fixture, 1)
+    await release()
+    await answered()
+    await release()
+
+    expect(await read).toMatchObject({ drafts: 1, published: 1 })
   })
 
   it('свой вызов за время запроса: созданная запись входит в его состав', async () => {

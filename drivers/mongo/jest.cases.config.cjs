@@ -1,7 +1,7 @@
 module.exports = {
   testEnvironment: 'node',
   roots: ['<rootDir>/tests/integrations'],
-  testMatch: ['**/cases.test.ts'],
+  testMatch: ['**/cases.test.ts', '**/indexes.test.ts'],
   moduleFileExtensions: ['ts', 'js', 'json'],
   testTimeout: 200000,
   transform: {

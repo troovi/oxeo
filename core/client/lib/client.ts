@@ -18,7 +18,7 @@ import type {
   ViewsMap,
   Where
 } from '@oxeo/scheme'
-import { ClientOptions, LiveStore } from './live-store'
+import { ClientOptions, LiveStore, RequestOptions } from './live-store'
 import { ClientChange, Read, Tracker, TrackerOptions } from './tracker'
 
 // types
@@ -75,7 +75,7 @@ export type DomainsApi<T extends DomainsMap> = {
 /** Клиент глазами привязки к фреймворку: сборщик прохода, загрузка его потребностей, отказы, подписка на изменения. */
 export interface BindingClient<Db, Views> {
   createTracker(options?: TrackerOptions): Tracker<Db, Views>
-  request(queries: Query[]): Promise<void>
+  request(queries: Query[], options?: RequestOptions): Promise<void>
   forgetFailures(keys: string[]): void
   subscribe(listener: (change: ClientChange) => void): () => void
 }
@@ -160,8 +160,8 @@ export const createClient = <
     },
     /** Для привязки: сборщик прохода, загрузка его потребностей, отказы, подписка на изменения. */
     createTracker,
-    request: (queries: Query[]) => {
-      return store.request(queries)
+    request: (queries: Query[], options?: RequestOptions) => {
+      return store.request(queries, options)
     },
     forgetFailures: (keys: string[]) => {
       store.forgetFailures(keys)

@@ -5,8 +5,21 @@
 import { FindOptions, Where } from '../../filter'
 import { ExtractType } from '../../utils'
 import { CollectionScheme, DiscriminatedMeta } from '../data-scheme'
+import type { ScalarField, ScalarValue } from '../scalar-field'
 
 export type IType = string | number
+
+/** Непустой набор скалярных полей верхнего уровня, общий для вариантов модели. */
+export interface GroupCountOptions<T, K extends ScalarField<T>> {
+  by: readonly [K, ...K[]]
+  where?: Where<T>
+}
+
+/** Одна непустая группа. Имена полей ключа могут совпадать с именем счётчика. */
+export interface CountGroup<Key = Record<string, ScalarValue>> {
+  key: Key
+  count: number
+}
 
 export interface CollectionApi<T = object, I extends IType = IType> {
   get: (id: I) => Promise<T | null>
@@ -18,6 +31,10 @@ export interface CollectionApi<T = object, I extends IType = IType> {
   exists: (id: I) => Promise<boolean>
   /** Число записей по фильтру; без фильтра — всех. */
   count: (filter?: Where<T>) => Promise<number>
+  /** Число записей для каждого сочетания значений. Порядок групп не определён. */
+  groupCount: <K extends ScalarField<T>>(
+    options: GroupCountOptions<T, K>
+  ) => Promise<CountGroup<Pick<T, K>>[]>
   // data changing
   update: (id: I, mutate: (model: T) => void) => Promise<boolean>
   create: (model: T) => Promise<boolean>

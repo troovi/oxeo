@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { Component, StrictMode, act, useRef, useState } from 'react'
+import { Component, StrictMode, act, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it } from 'vitest'
 import type { Query, QueryBatch } from '@oxeo/scheme'
@@ -429,6 +429,145 @@ describe('useDb', () => {
     await settle()
 
     expect(container.textContent).toBe('1')
+  })
+
+  it('два читателя в StrictMode делят обновление, после закрытия последнего оно не уходит', async () => {
+    const { useDb, emit, log } = setup()
+
+    const Screen = () => {
+      const { data } = useDb((_, views) => views.stats.total({}))
+
+      return <b>{data?.count ?? '-'}</b>
+    }
+
+    const mountScreen = () => {
+      return mount(
+        <StrictMode>
+          <Screen />
+        </StrictMode>
+      )
+    }
+
+    const first = await mountScreen()
+    const second = await mountScreen()
+
+    await settle()
+    await first.unmount()
+    await act(() => {
+      emit('stats', { id: 1 })
+      emit('stats', { id: 2 })
+    })
+
+    expect(second.container.textContent).toBe('0')
+    await settle()
+    expect(second.container.textContent).toBe('2')
+    expect(log).toEqual([['view:stats'], ['view:stats']])
+
+    emit('stats', { id: 3 })
+    await second.unmount()
+    await settle()
+    expect(log).toHaveLength(2)
+
+    const reopened = await mountScreen()
+
+    expect(reopened.container.textContent).toBe('-')
+    await settle()
+    expect(reopened.container.textContent).toBe('3')
+    expect(log).toHaveLength(3)
+    await reopened.unmount()
+  })
+
+  it('после смены параметров обновляется только последнее представление, once не остаётся подписанным', async () => {
+    const { useDb, emit, log } = setup()
+    const control = { change: () => {} }
+
+    const Screen = () => {
+      const [id, setId] = useState(1)
+      const live = useDb((_, views) => views.stats.total({ id }))
+      const snapshot = useDb((_, views) => views.stats.total({ id: 3 }), { once: true })
+
+      control.change = () => setId(2)
+
+      return (
+        <b>
+          {live.data?.count} / {snapshot.data?.count}
+        </b>
+      )
+    }
+
+    const { container, unmount } = await mount(<Screen />)
+
+    await settle()
+    await act(() => control.change())
+    await settle()
+    emit('stats', { id: 1 })
+    await settle()
+    expect(log).toEqual([['view:stats', 'view:stats'], ['view:stats'], ['view:stats']])
+    expect(container.textContent).toBe('1 / 0')
+    await unmount()
+  })
+
+  it('смена компонента в том же рендере, где закрывается прежний читатель, не оставляет старое значение', async () => {
+    const { useDb, emit, log } = setup()
+    const control = { replace: () => {} }
+
+    const Reader = () => {
+      const { data } = useDb((_, views) => views.stats.total({}))
+
+      return <b>{data?.count}</b>
+    }
+
+    const Screen = () => {
+      const [id, setId] = useState(1)
+
+      control.replace = () => setId(2)
+
+      return <Reader key={id} />
+    }
+
+    const { container, unmount } = await mount(<Screen />)
+
+    await settle()
+    await act(() => {
+      emit('stats', { id: 1 })
+      control.replace()
+    })
+    await settle()
+    expect(container.textContent).toBe('1')
+    expect(log).toHaveLength(2)
+    await unmount()
+  })
+
+  it('изменение между чтением кэша и монтажом подписки не теряется', async () => {
+    const { client, useDb, emit, log } = setup()
+
+    await client.read((_, views) => views.stats.total({}))
+
+    const Change = () => {
+      useLayoutEffect(() => {
+        emit('stats', { id: 1 })
+      }, [])
+
+      return null
+    }
+
+    const Screen = () => {
+      const { data } = useDb((_, views) => views.stats.total({}))
+
+      return (
+        <b>
+          <Change />
+          {data?.count}
+        </b>
+      )
+    }
+
+    const { container, unmount } = await mount(<Screen />)
+
+    await settle()
+    expect(container.textContent).toBe('1')
+    expect(log).toHaveLength(2)
+    await unmount()
   })
 
   it('ошибка полного прохода идёт в границу ошибок, ошибка на пустых данных — нет', async () => {

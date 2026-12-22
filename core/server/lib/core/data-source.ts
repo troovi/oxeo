@@ -1,4 +1,11 @@
-import { CollectionApi, CollectionScheme, CollectionsOf, DataScheme, IType } from '@oxeo/scheme'
+import {
+  CollectionApi,
+  CollectionScheme,
+  CollectionsOf,
+  DataScheme,
+  IType,
+  isScalarField
+} from '@oxeo/scheme'
 import { xRay } from '../utils/x-ray'
 import { __DEV__ } from '../utils'
 
@@ -59,6 +66,22 @@ export class DataSource<Scheme extends CollectionScheme, Driver extends Collecti
         },
         count: (filter = {}) => {
           return driver.count({ model: collectionScheme.name, filter })
+        },
+        groupCount: async ({ by, where = {} }) => {
+          const model = collectionScheme.name
+          const { scheme } = dataScheme.models[model]
+
+          if (!by.length || new Set(by).size !== by.length) {
+            throw new Error(`Expected distinct fields for ${model}.groupCount`)
+          }
+
+          for (const field of by) {
+            if (!isScalarField(scheme, field)) {
+              throw new Error(`Invalid group field ${model}.${field}`)
+            }
+          }
+
+          return driver.groupCount({ model, filter: where, by })
         },
         // data changing
         create: (data) => {

@@ -13,6 +13,7 @@ import {
   TypeMetadataStorage
 } from '../storages/metadata.storage'
 import { IType } from './types/collections.types'
+import { isScalarField, ScalarField } from './scalar-field'
 import { KeyOfType, Type } from '../utils'
 
 interface RelationInfo {
@@ -47,11 +48,18 @@ export interface DiscriminatedMeta<B = unknown, VU = unknown, DK extends string 
   readonly __variants?: VU
 }
 
+type CompoundIndex<K extends string> = readonly [K, K, ...K[]]
+
+export interface CollectionOptions<T> {
+  /** Составные индексы по общим полям модели. Порядок полей задаёт порядок ключей индекса. */
+  indexes?: readonly CompoundIndex<ScalarField<T>>[]
+}
+
 export interface CollectionInfo<
   T,
   K extends KeyOfType<T, IType> = KeyOfType<T, IType>,
   DM extends DiscriminatedMeta | null = null
-> {
+> extends CollectionOptions<T> {
   model: Type<T>
   name: string
   identifierKey: K
@@ -368,18 +376,65 @@ export class DataScheme<T extends CollectionScheme> {
   }
 }
 
-// prettier-ignore
-export const defineCollection = <T, K extends KeyOfType<T, IType>>(model: Type<T>, identifierKey: K): CollectionInfo<T, K> => {
-  const data = TypeMetadataStorage.getModelSchemaByTarget(() => model)
+const checkIndexes = (model: ModelScheme, indexes: readonly CompoundIndex<string>[]) => {
+  const seen = new Set<string>()
 
-  if(data.identifier.propertyKey !== identifierKey){
-    throw new Error(`Provided ${identifierKey as string} not match with model ${data.identifier.propertyKey}`)
+  for (const fields of indexes) {
+    if (fields.length < 2 || new Set(fields).size !== fields.length) {
+      throw new Error(`Expected at least two distinct fields in index on "${model.name}": ${fields}`)
+    }
+
+    for (const field of fields) {
+      if (!isScalarField(model, field)) {
+        throw new Error(`Invalid index field "${model.name}.${field}": expected a common scalar field`)
+      }
+    }
+
+    const key = JSON.stringify(fields)
+
+    if (seen.has(key)) {
+      throw new Error(`Duplicate index on "${model.name}": ${fields}`)
+    }
+
+    seen.add(key)
   }
-
-  return { model, name: data.name, identifierType: {} as T[K], identifierKey, discriminated: null }
 }
 
-export interface DiscriminatedCollectionOptions<B, D extends readonly Type<unknown>[], K, DK> {
+export const defineCollection = <T, K extends KeyOfType<T, IType>>(
+  model: Type<T>,
+  identifierKey: K,
+  options: CollectionOptions<T> = {}
+): CollectionInfo<T, K> => {
+  const data = TypeMetadataStorage.getModelSchemaByTarget(() => model)
+
+  if (data.identifier.propertyKey !== identifierKey) {
+    throw new Error(
+      `Provided ${identifierKey as string} not match with model ${data.identifier.propertyKey}`
+    )
+  }
+
+  const info: CollectionInfo<T, K> = {
+    model,
+    name: data.name,
+    identifierType: {} as T[K],
+    identifierKey,
+    discriminated: null
+  }
+
+  if (options.indexes) {
+    checkIndexes(data, options.indexes)
+    info.indexes = options.indexes
+  }
+
+  return info
+}
+
+export interface DiscriminatedCollectionOptions<
+  B,
+  D extends readonly Type<unknown>[],
+  K,
+  DK
+> extends CollectionOptions<B> {
   baseScheme: Type<B>
   discriminators: D
   identifier: K
@@ -410,10 +465,7 @@ export const defineDiscriminatedCollection = <
     )
   }
 
-  const base = defineCollection(
-    options.baseScheme as Type<DiscriminatedFrom<D>>,
-    options.identifier as unknown as KeyOfType<DiscriminatedFrom<D>, IType>
-  )
+  const base = defineCollection(options.baseScheme, options.identifier, options)
 
   return {
     ...base,

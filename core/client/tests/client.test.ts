@@ -648,9 +648,15 @@ describe('окна find и представления', () => {
 
     await seed(fixture, [30, 10])
 
-    const run = () => tracker.run((_, views) => views.notes.summary({ authorId: 1 }))
+    const run = () => {
+      return tracker.run((_, views) => views.notes.summary({ authorId: 1 }))
+    }
 
-    expect(run()).toMatchObject({ isComplete: false })
+    const unsubscribe = tracker.subscribeViews()
+    const first = run()
+
+    tracker.commit(first.trace)
+    expect(first).toMatchObject({ isComplete: false })
     expect([...tracker.needs.values()]).toEqual([
       { kind: 'view', view: 'notes', method: 'summary', params: { authorId: 1 } }
     ])
@@ -675,6 +681,73 @@ describe('окна find и представления', () => {
     expect(viewRuns.count).toBe(runs + 1)
     expect(queries).toHaveLength(2)
     expect(changes.some((change) => tracker.isAffected(change))).toBe(true)
+    unsubscribe()
+  })
+
+  it('разовое чтение сохраняется до изменения, затем следующий читатель ждёт свежего значения', async () => {
+    const fixture = createRuntime()
+    const { client, queries } = connectClient(fixture)
+    const summary = () => {
+      return client.read((_, views) => views.notes.summary({ authorId: 1 }))
+    }
+
+    await seed(fixture, [30, 10])
+    expect(await summary()).toMatchObject({ drafts: 2 })
+    expect(await summary()).toMatchObject({ drafts: 2 })
+    expect(queries).toHaveLength(1)
+
+    await fixture.runtime.run({ domain: 'notes', method: 'publish', params: { noteId: 1 } }, null)
+    await tick(20)
+
+    expect(queries).toHaveLength(1)
+    expect(peek(client, (_, views) => views.notes.summary({ authorId: 1 }))).toBeUndefined()
+    expect(await summary()).toMatchObject({ drafts: 1, published: 1 })
+    expect(queries).toHaveLength(2)
+  })
+
+  it('прежняя привязка узнаёт об устаревании из общей подписки', async () => {
+    const fixture = createRuntime()
+    const { client } = connectClient(fixture)
+    const tracker = client.createTracker()
+    const changes: ClientChange[] = []
+
+    await seed(fixture, [30])
+    await client.read((_, views) => views.notes.summary({ authorId: 1 }))
+    tracker.commit(tracker.run((_, views) => views.notes.summary({ authorId: 1 })).trace)
+    client.subscribe((change) => changes.push(change))
+    await fixture.runtime.run({ domain: 'notes', method: 'publish', params: { noteId: 1 } }, null)
+
+    expect(changes.some((change) => tracker.isAffected(change))).toBe(true)
+    expect(tracker.run((_, views) => views.notes.summary({ authorId: 1 })).isComplete).toBe(false)
+    expect(tracker.needs.size).toBe(1)
+  })
+
+  it('до отправки пакета подписка закрылась, разовое чтение всё равно получает результат', async () => {
+    const fixture = createRuntime()
+    const { client, queries } = connectClient(fixture)
+    const tracker = client.createTracker()
+    const subscribe = () => {
+      const unsubscribe = tracker.subscribeViews()
+      const pass = tracker.run((_, views) => views.notes.summary({ authorId: 1 }))
+
+      tracker.commit(pass.trace)
+
+      const request = client.request([...tracker.needs.values()], { subscribedViewsOnly: true })
+
+      unsubscribe()
+      return request
+    }
+
+    await seed(fixture, [30])
+    await subscribe()
+    expect(queries).toHaveLength(0)
+
+    const pending = subscribe()
+    const read = client.read((_, views) => views.notes.summary({ authorId: 1 }))
+
+    await pending
+    expect(await read).toMatchObject({ drafts: 1 })
+    expect(queries).toHaveLength(1)
   })
 
   it('значение представления: покрыто после загрузки, пересинхронизация забывает', async () => {

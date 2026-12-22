@@ -52,7 +52,7 @@ interface Readers<Db, Views> {
 }
 
 interface TrackerParams<Db, Views> extends TrackerOptions {
-  store: Pick<LiveStore, 'read' | 'changes'>
+  store: Pick<LiveStore, 'read' | 'changes'> & Partial<Pick<LiveStore, 'updateViewSubscriptions'>>
   /** Читатели сборщика: `read` — чтение запроса в его проходе. */
   createReaders: (read: (query: Query) => unknown) => Readers<Db, Views>
 }
@@ -87,6 +87,8 @@ export class Trace {
   readonly records = new Map<string, Set<string>>()
   /** Ключи прочитанных запросов. */
   readonly queries = new Set<string>()
+  /** Ключи представлений для фонового обновления на время подписки. */
+  views?: Set<string>
   /** Коллекции, прочитанные из загруженных целиком. */
   readonly collections = new Set<string>()
   /** Прокси записей прохода: один на запись. */
@@ -141,6 +143,7 @@ export class Tracker<Db = unknown, Views = unknown> {
   private committed: Trace | null = null
   private isRunning = false
   private isReleased = false
+  private isSubscribed = false
 
   private store: TrackerParams<Db, Views>['store']
   private readers: Readers<Db, Views>
@@ -171,6 +174,11 @@ export class Tracker<Db = unknown, Views = unknown> {
   /** Ключи запросов, прочитанных последним проходом. */
   get queries() {
     return this.latest.queries
+  }
+
+  watchView(key: string) {
+    this.latest.views ??= new Set()
+    this.latest.views.add(key)
   }
 
   /** Коллекции, прочитанные последним проходом из загруженных целиком. */
@@ -218,20 +226,39 @@ export class Tracker<Db = unknown, Views = unknown> {
    */
   commit(trace: Trace) {
     if (!this.isReleased) {
+      if (this.isSubscribed) {
+        this.store.updateViewSubscriptions?.(this.committed?.views, trace.views)
+      }
+
       this.committed = trace
+    }
+  }
+
+  /** Только зафиксированный проход подписанного компонента поддерживает представления в актуальном состоянии. */
+  subscribeViews() {
+    this.isSubscribed = true
+    this.store.updateViewSubscriptions?.(undefined, this.committed?.views)
+
+    return () => {
+      this.isSubscribed = false
+      this.store.updateViewSubscriptions?.(this.committed?.views, undefined)
     }
   }
 
   /** Разовое чтение получило результат: сборщик забывает прочитанное и больше ни на что не реагирует. */
   release() {
+    if (this.isSubscribed) {
+      this.store.updateViewSubscriptions?.(this.committed?.views, undefined)
+    }
+
     this.latest = new Trace(this.store.changes)
     this.committed = null
     this.isReleased = true
   }
 
   /** Менялись ли данные клиента после прохода: подписка появляется позже него и этих изменений не видела. */
-  hasMissedChanges() {
-    return !this.isReleased && this.store.changes !== this.latest.seenChanges
+  hasMissedChanges(trace = this.latest) {
+    return !this.isReleased && this.store.changes !== trace.seenChanges
   }
 
   /** Набор прочитанных полей записи в следе идущего прохода; заводится пустым — «важна сама запись». */

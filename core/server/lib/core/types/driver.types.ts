@@ -1,4 +1,4 @@
-import { FindOptions, IType } from '@oxeo/scheme'
+import { CountGroup, FindOptions, IType } from '@oxeo/scheme'
 
 export namespace PatchActions {
   interface BasePatch {
@@ -58,6 +58,10 @@ export namespace CollectionDriverParams {
     opts?: FindOptions
   }
 
+  export interface GroupCount extends Filter {
+    by: readonly string[]
+  }
+
   /** Число записей; без фильтра — всех. */
   export interface Count extends Model {
     filter?: object
@@ -74,6 +78,7 @@ export interface CollectionDriver {
   findBy: (params: CollectionDriverParams.Find) => Promise<object[]>
   existsBy: (filter: CollectionDriverParams.Filter) => Promise<boolean>
   count: (params: CollectionDriverParams.Count) => Promise<number>
+  groupCount: (params: CollectionDriverParams.GroupCount) => Promise<CountGroup[]>
   // setters (private - cannot be accesed from dataSource level)
   create: (params: CollectionDriverParams.Create) => Promise<void>
   remove: (params: CollectionDriverParams.Record) => Promise<void>

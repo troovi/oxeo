@@ -82,6 +82,11 @@ export const createUseDb = <Db, Views>(client: BindingClient<Db, Views>) => {
     useLayoutEffect(() => {
       if (pass) {
         tracker.commit(pass.trace)
+
+        // Пока шёл рендер, прежний подписчик мог закрыться и освободить устаревшее значение.
+        if (pass.trace.views && tracker.hasMissedChanges(pass.trace)) {
+          refresh()
+        }
       }
     })
 
@@ -95,7 +100,7 @@ export const createUseDb = <Db, Views>(client: BindingClient<Db, Views>) => {
 
     useEffect(() => {
       if (needs.length > 0) {
-        client.request(needs).catch(refresh)
+        client.request(needs, { subscribedViewsOnly: true }).catch(refresh)
       }
     })
 
@@ -121,6 +126,7 @@ const useTracker = <Db, Views>(client: BindingClient<Db, Views>, plain: boolean)
   const [tracker] = useState(() => client.createTracker({ plain }))
   const [{ subscribe, getSnapshot }] = useState(() => subscriptionOf(client, tracker))
 
+  useLayoutEffect(() => tracker.subscribeViews?.(), [tracker])
   useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
   return tracker

@@ -1,4 +1,4 @@
-import { CollectionScheme, DataScheme } from '@oxeo/scheme'
+import { CollectionScheme, CountGroup, DataScheme, matches } from '@oxeo/scheme'
 import { CollectionDriver, CollectionDriverParams } from '@oxeo/server'
 import { MemoryTableDriver } from './table.driver'
 import { IndexedCollectionStore } from './indexed.collection'
@@ -43,6 +43,29 @@ export class MemoryCollectionDriver<Scheme extends CollectionScheme> implements 
 
   async count({ model, filter }: CollectionDriverParams.Count) {
     return this.collections[model].count(filter)
+  }
+
+  async groupCount({ model, filter, by }: CollectionDriverParams.GroupCount) {
+    const groups = new Map<string, CountGroup>()
+
+    for (const record of this.collections[model].getAll()) {
+      if (!matches(record, filter)) {
+        continue
+      }
+
+      const key = Object.fromEntries(by.map((field) => [field, Reflect.get(record, field) ?? null]))
+      const id = JSON.stringify(key)
+      const group = groups.get(id)
+
+      if (group) {
+        group.count++
+        continue
+      }
+
+      groups.set(id, { key, count: 1 })
+    }
+
+    return [...groups.values()]
   }
 
   // mutations

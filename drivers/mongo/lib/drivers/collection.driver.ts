@@ -1,4 +1,4 @@
-import { CollectionScheme, DataScheme, ExtractType } from '@oxeo/scheme'
+import { CollectionScheme, CountGroup, DataScheme, ExtractType } from '@oxeo/scheme'
 import { CollectionDriver, CollectionDriverParams } from '@oxeo/server'
 import { MongoRelationsTable } from './table.driver'
 import { Connection, Model, Schema } from 'mongoose'
@@ -50,24 +50,20 @@ export class MongoCollectionDriver<Scheme extends CollectionScheme> implements C
     }
 
     for (const name in dataScheme.collectionsScheme) {
-      const model = dataScheme.collectionsScheme[name].name
+      const { name: model, indexes } = dataScheme.collectionsScheme[name]
       const scheme = dataScheme.models[model].scheme
+      const schema = new Schema(factory.createForScheme(scheme), {
+        ...options,
+        ...(scheme.type === 'discriminated' ? { discriminatorKey: scheme.discriminatorKey } : {})
+      })
 
-      const baseDefinition = factory.createForScheme(scheme)
-
-      if (scheme.type === 'base') {
-        this.collections[model] = getModel(model, new Schema(baseDefinition, options))
+      for (const fields of indexes ?? []) {
+        schema.index(Object.fromEntries(fields.map((field) => [field, 1 as const])))
       }
 
-      if (scheme.type === 'discriminated') {
-        this.collections[model] = getModel(
-          model,
-          new Schema(baseDefinition, {
-            ...options,
-            discriminatorKey: scheme.discriminatorKey
-          })
-        )
+      this.collections[model] = getModel(model, schema)
 
+      if (scheme.type === 'discriminated') {
         this.discriminatedModels[model] = {
           discriminatorKey: scheme.discriminatorKey,
           models: {}
@@ -149,6 +145,19 @@ export class MongoCollectionDriver<Scheme extends CollectionScheme> implements C
     const result = await this.collections[model].exists(buildFlattenMap(filter))
 
     return result !== null
+  }
+
+  async groupCount({ model, filter, by }: CollectionDriverParams.GroupCount) {
+    // У записей прежней схемы поле может отсутствовать. Они входят в одну группу с null.
+    const key = Object.fromEntries(by.map((field) => [field, { $ifNull: [`$${field}`, null] }]))
+
+    return this.collections[model]
+      .aggregate<CountGroup>([
+        { $match: buildFlattenMap(filter) },
+        { $group: { _id: key, count: { $sum: 1 } } },
+        { $project: { _id: 0, key: '$_id', count: 1 } }
+      ])
+      .exec()
   }
 
   // setters

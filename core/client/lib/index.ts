@@ -7,7 +7,7 @@ export * from './client'
 export * from './tracker'
 
 export { QueryFailedError } from './live-store'
-export type { ClientOptions, ClientTransport } from './live-store'
+export type { ClientOptions, ClientTransport, RequestOptions } from './live-store'
 export type {
   DomainEvent,
   Query,

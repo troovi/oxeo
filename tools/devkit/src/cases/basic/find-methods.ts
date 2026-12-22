@@ -121,3 +121,42 @@ export const caseFIC = createSearchCase('#FIC - find methods support nested filt
     ]
   }
 })
+
+export const caseFID = createSearchCase('#FID - groupCount groups filtered records by scalar fields', {
+  execute: async (kit, dataSource) => {
+    await kit.addOfficeWorker({ workerId: 1 })
+    await kit.addOfficeWorker({ workerId: 2 })
+    await kit.addOfficeWorker({ workerId: 3 })
+
+    await kit.addClient({ clientId: 101, managerId: 1, subManagerId: null })
+    await kit.addClient({ clientId: 102, managerId: 1, subManagerId: null })
+    await kit.addClient({ clientId: 103, managerId: 2, subManagerId: 3 })
+    await kit.addClient({ clientId: 104, managerId: 1, subManagerId: 3 })
+
+    const { client } = dataSource.collections
+    const filtered = await client.groupCount({
+      by: ['managerId', 'subManagerId'],
+      where: { clientId: { in: [101, 102, 103] } }
+    })
+    const all = await client.groupCount({ by: ['managerId'] })
+    const empty = await client.groupCount({ by: ['managerId'], where: { clientId: 999 } })
+
+    return [
+      {
+        result: filtered.sort((a, b) => a.key.managerId - b.key.managerId),
+        expect: [
+          { key: { managerId: 1, subManagerId: null }, count: 2 },
+          { key: { managerId: 2, subManagerId: 3 }, count: 1 }
+        ]
+      },
+      {
+        result: all.sort((a, b) => a.key.managerId - b.key.managerId),
+        expect: [
+          { key: { managerId: 1 }, count: 3 },
+          { key: { managerId: 2 }, count: 1 }
+        ]
+      },
+      { result: empty, expect: [] }
+    ]
+  }
+})
