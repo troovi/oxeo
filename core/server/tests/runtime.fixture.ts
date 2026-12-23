@@ -23,7 +23,7 @@ import {
   schemaOf
 } from '@oxeo/scheme'
 import { Domain, Service, View } from '@oxeo/scheme/di'
-import { DataSource, DomainRuntime, PartialWrite, QueryFailure } from '../lib'
+import { DataSource, DomainRuntime, EventFor, PartialWrite, QueryFailure, RuntimeVisibility } from '../lib'
 
 export type Source = 'notes' | 'authors'
 
@@ -248,8 +248,11 @@ export const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 export const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** Рантайм на базовом драйвере: события копятся в `events` и уходят слушателям потока. */
-export const createRuntime = () => {
+export const createRuntime = (
+  visibility?: RuntimeVisibility<ReturnType<typeof source>['collections'], string>
+) => {
   const events: DomainEvent[] = []
+  const projections: (EventFor<string> | undefined)[] = []
   const partial: PartialWrite[] = []
   const queryErrors: QueryFailure[] = []
   const stream = new Set<(event: DomainEvent) => void>()
@@ -268,8 +271,10 @@ export const createRuntime = () => {
       return { name, roles: name === 'редактор' ? ['editor'] : [] }
     },
     access: { rolesOf: (actor) => actor.roles, labelOf: (role) => ROLE_LABELS[role] },
+    visibility,
     today: () => '2026-01-01',
-    broadcast: (event) => {
+    broadcast: (event, eventFor) => {
+      projections.push(eventFor)
       events.push(clone(event))
       stream.forEach((listener) => listener(clone(event)))
     },
@@ -277,5 +282,5 @@ export const createRuntime = () => {
     onQueryError: (info) => queryErrors.push(info)
   })
 
-  return { runtime, serverSource, events, partial, queryErrors, stream }
+  return { runtime, serverSource, events, projections, partial, queryErrors, stream }
 }

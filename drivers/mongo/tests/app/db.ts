@@ -1,7 +1,7 @@
 import { MongooseModuleOptions } from '../../lib/mongoose-options.interface'
 
 const DB_NAME = 'oxeo-test'
-const DB_PORT = 27017
+const DB_PORT = Number(process.env.OXEO_TEST_PORT ?? 27017)
 const DB_AUTH = 'admin'
 const DB_PASS = 'example'
 const DB_HOST = '127.0.0.1'

@@ -17,7 +17,6 @@ import type {
   DomainEvent,
   DomainRoutes,
   DomainsMap,
-  FindOptions,
   IType,
   ParamsSchema,
   Queries,
@@ -37,15 +36,9 @@ import { Container, InjectionError, Token } from './container'
 import { CounterCollection, CounterKey, createIdSource } from './ids'
 import { ViewCache } from './view-cache'
 import { ViewChange, ViewReads } from './view-reads'
+import { EventFor, ReadableCollection, RuntimeVisibility, Visibility } from './visibility'
 
 // types
-
-/** Чтения коллекции, которые нужны рантайму: новые версии записей и пакеты запросов. */
-interface ReadableCollection {
-  get(id: IType): Promise<object | null>
-  findBy(filter: object, opts?: FindOptions): Promise<object[]>
-  count(filter: object): Promise<number>
-}
 
 /** Экземпляр представлений глазами рантайма: методы вызываются по именам из запроса. */
 interface ViewInstance {
@@ -125,10 +118,12 @@ export interface RuntimeOptions<
   resolveActor: (identity: Identity) => Actor | Promise<Actor>
   /** Доступ к операциям `@Allow` и `@System`: рантайм проверяет его после актора, до тела метода. */
   access?: RuntimeAccess<Actor>
+  /** Ограничения чтения и рассылки записей. Не меняют доступ доменов к коллекциям. */
+  visibility?: RuntimeVisibility<C, Identity>
   /** Дата `YYYY-MM-DD` момента `at` в часовом поясе приложения. */
   today: (at: number) => string
-  /** Рассылка события всем клиентам (включая вызывающего — он отбросит дубль по ревизии). */
-  broadcast: (event: DomainEvent) => void
+  /** Безопасное для всех событие и, при наличии ограничений, его версия для конкретного подключения. */
+  broadcast: (event: DomainEvent, eventFor?: EventFor<Identity>) => void
   /** Частичная запись: залогировать и разослать клиентам команду пересинхронизации. */
   onPartialWrite: (info: PartialWrite) => void
   /**
@@ -261,6 +256,7 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
   // options
 
   private options: RuntimeOptions<T, C, Identity, Actor, V>
+  private visibility?: Visibility<Identity>
 
   /**
    * Сборка и проверка при старте: у классов реестров — роли `@Domain()` и `@View()`, все домены собираются в области
@@ -281,6 +277,9 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
     assertRoles(views, 'view')
 
     this.options = options
+    if (options.visibility) {
+      this.visibility = new Visibility(options.visibility, scheme.collectionsScheme)
+    }
     this.scheme = scheme
     this.collections = collections as unknown as Record<string, ReadableCollection>
     this.container = new Container({ where: 'в рантайме', values })
@@ -357,7 +356,7 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
         this.isRecording = false
 
         // Пока драйвер читает итоговые записи, ответ на запрос ещё относится к предыдущей ревизии.
-        const { changes, invalidatedViews } = await this.changesOf()
+        const { changes, invalidatedViews, versions } = await this.changesOf()
         const event: DomainEvent<DomainRoutes<T>[D][M]['answer']> = {
           epoch: this.epoch,
           revision: ++this.lastRevision,
@@ -368,6 +367,18 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
           result: result as DomainRoutes<T>[D][M]['answer'],
           changes,
           invalidatedViews
+        }
+
+        const eventFor = this.visibility?.project(event, versions)
+
+        if (eventFor) {
+          const common = eventFor(null)
+          const own = identity === null ? event : eventFor(identity)
+
+          this.options.broadcast(common, eventFor)
+
+          // Ответ операции принадлежит вызывающему. Изменённые записи — только в его области видимости.
+          return { ...event, changes: own.changes }
         }
 
         this.options.broadcast(event)
@@ -418,12 +429,14 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
       const collection = this.collectionOf[model]
       const record = await this.collections[collection].get(id)
 
-      versions.push({ collection, id, record, writes })
+      const snapshot = this.visibility?.restricted(collection) ? structuredClone(record) : record
+
+      versions.push({ collection, id, record: snapshot, writes })
       changes.push({ collection, id, record: record && this.serialize(record) })
     }
 
     const invalidatedViews = this.viewCache.invalidate(versions, this.options.today(Date.now()))
-    return { changes, invalidatedViews }
+    return { changes, invalidatedViews, versions }
   }
 
   // queries
@@ -449,14 +462,14 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
           continue
         }
 
-        results.push(await this.resolve(item, versions))
+        results.push(await this.resolve(item, versions, identity))
       } catch (error) {
         this.options.onQueryError?.({ query: item, error })
         results.push({ error: queryError(error) })
       }
     }
 
-    await this.capture(versions)
+    await this.capture(versions, identity)
 
     return { epoch: this.epoch, revision, records: [...versions.values()], results }
   }
@@ -464,13 +477,17 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
   /** Один запрос пакета: записи — в ответ, результат — их id или число. */
   private async resolve(
     item: Exclude<Query, Queries.View>,
-    versions: AnswerVersions
+    versions: AnswerVersions,
+    identity: Identity | null
   ): Promise<QueryResult> {
-    const collection = this.collections[item.collection]
-
-    if (!this.scheme.collectionsScheme[item.collection] || !collection) {
+    if (
+      typeof item.collection !== 'string' ||
+      !Object.prototype.hasOwnProperty.call(this.scheme.collectionsScheme, item.collection)
+    ) {
       throw new DomainError('notFound', `Collection ${item.collection} not found`)
     }
+
+    const collection = this.visibleCollection(item.collection, identity)
 
     if (item.kind === 'count') {
       const count = await collection.count(item.where ?? {})
@@ -479,7 +496,7 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
     }
 
     if (item.kind === 'get') {
-      const found = await this.findByIds(item.collection, item.ids)
+      const found = await this.findByIds(item.collection, item.ids, identity)
 
       return { ids: this.addRecords({ versions, collection: item.collection, records: found }) }
     }
@@ -512,7 +529,7 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
 
     return this.viewCache.resolve(key, ctx.today, (reads) => {
       const ViewClass = (this.options.views as ViewsMap)[item.view]
-      const instance = this.viewScope(reads).get(ViewClass) as ViewInstance
+      const instance = this.viewScope(reads, identity).get(ViewClass) as ViewInstance
 
       return instance[item.method](params, ctx)
     })
@@ -523,15 +540,15 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
    * прочитанного, выдачи идентификаторов нет, экземпляры области рантайма в неё не попадают — их чтения прошли бы мимо
    * учёта.
    */
-  private viewScope(reads: ViewReads) {
-    const collections = this.readOnlyCollections(reads)
+  private viewScope(reads: ViewReads, identity: Identity | null = null) {
+    const collections = this.readOnlyCollections(reads, identity)
     const values = new Map<Token, unknown>([[Collections, collections]])
 
     return this.container.child({ where: 'в представлении', values })
   }
 
   /** Запоминаем вызов метода и его условия, в том числе у сервисов представления. Запись запрещена. */
-  private readOnlyCollections(reads: ViewReads) {
+  private readOnlyCollections(reads: ViewReads, identity: Identity | null) {
     const collections = this.collections
 
     return new Proxy(collections, {
@@ -541,6 +558,8 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
         if (typeof name !== 'string' || !collection) {
           return collection
         }
+
+        const visible = this.visibleCollection(name, identity)
 
         return new Proxy(collection, {
           get: (inner, method) => {
@@ -560,12 +579,28 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
                 const model = this.scheme.collectionsScheme[name].name
 
                 for (const ref of this.scheme.models[model].refscheme.inverseRefs) {
+                  if (this.visibility?.restricted(this.collectionOf[ref.model])) {
+                    throw new DomainError('forbidden', 'Restricted external relations')
+                  }
+
                   reads.track(this.collectionOf[ref.model], 'getAll', undefined)
                 }
               }
 
-              reads.track(name, String(method), args[0])
-              return Reflect.apply(member, inner, args)
+              // Смена видимости меняет даже count и exists при прежних id и полях фильтра.
+              if (this.visibility?.restricted(name)) {
+                reads.track(name, 'getAll', undefined)
+              } else {
+                reads.track(name, String(method), args[0])
+              }
+
+              const read = Reflect.get(visible, method)
+
+              if (typeof read !== 'function') {
+                throw new DomainError('forbidden', `Restricted read ${name}.${String(method)}`)
+              }
+
+              return Reflect.apply(read, visible, args)
             }
           }
         })
@@ -578,7 +613,7 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
    * (общей и её формы); цели, которых в ответе нет, читаются одним запросом на коллекцию. Захваченные записи сами дальше
    * не захватывают.
    */
-  private async capture(versions: AnswerVersions) {
+  private async capture(versions: AnswerVersions, identity: Identity | null) {
     const wanted = new Map<string, Set<IType>>()
 
     for (const { collection, record } of versions.values()) {
@@ -605,16 +640,28 @@ export class DomainRuntime<T extends DomainsMap, C, Identity, Actor, V extends V
     }
 
     for (const [collection, ids] of wanted) {
-      const found = await this.findByIds(collection, [...ids])
+      const found = await this.findByIds(collection, [...ids], identity)
 
       this.addRecords({ versions, collection, records: found })
     }
   }
 
-  private findByIds(collection: string, ids: IType[]) {
-    const idKey = this.scheme.collectionsScheme[collection].identifierKey as string
+  private visibleCollection(name: string, identity: Identity | null) {
+    const source = this.collections[name]
+    const idKey = this.scheme.collectionsScheme[name].identifierKey as string
 
-    return this.collections[collection].findBy({ [idKey]: { in: ids } })
+    return this.visibility?.collection(name, source, idKey, identity) ?? source
+  }
+
+  private async findByIds(collection: string, ids: IType[], identity: Identity | null) {
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== 'string' && typeof id !== 'number')) {
+      throw new DomainError('params', 'Expected an array of identifiers')
+    }
+
+    const idKey = this.scheme.collectionsScheme[collection].identifierKey as string
+    const rows = await this.collections[collection].findBy({ [idKey]: { in: ids } })
+
+    return this.visibility?.filter(collection, identity, rows) ?? rows
   }
 
   /** Записи — в версии ответа; результат — их id. */

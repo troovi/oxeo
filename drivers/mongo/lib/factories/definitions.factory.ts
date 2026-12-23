@@ -124,7 +124,8 @@ export class DefinitionsFactory<T extends CollectionScheme> {
       }
       case 'reference-set': {
         return {
-          type: [TypesTranslator[refModel.identifier.options.type]]
+          type: [TypesTranslator[refModel.identifier.options.type]],
+          ...indexOptions(reference.options ?? {})
         }
       }
       case 'belongs-to': {

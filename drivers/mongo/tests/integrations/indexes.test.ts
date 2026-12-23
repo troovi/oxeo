@@ -6,6 +6,7 @@ import {
   Identifier,
   Model,
   Prop,
+  ReferenceSet,
   defineCollection,
   defineDiscriminatedCollection
 } from '@oxeo/scheme'
@@ -23,6 +24,12 @@ class IndexedNote {
 
   @Prop({ type: 'boolean' })
   pinned: boolean
+
+  @ReferenceSet(() => IndexedEntry, { index: true })
+  entryIds: number[]
+
+  @ReferenceSet(() => IndexedEntry)
+  otherIds: number[]
 }
 
 @DiscriminatedModel({ name: 'IndexedEntry', discriminatorKey: 'kind' })
@@ -71,6 +78,8 @@ test('Mongo создаёт составные индексы в заданном
 
     expect(noteIndexes).toContainEqual(expect.objectContaining({ name: 'id_1', unique: true }))
     expect(noteIndexes).toContainEqual(expect.objectContaining({ name: 'authorId_1' }))
+    expect(noteIndexes).toContainEqual(expect.objectContaining({ name: 'entryIds_1' }))
+    expect(noteIndexes).not.toContainEqual(expect.objectContaining({ name: 'otherIds_1' }))
     expect(noteIndexes).toContainEqual(expect.objectContaining({ name: 'authorId_1_pinned_1_id_1' }))
     expect(noteIndexes).toContainEqual(expect.objectContaining({ name: 'pinned_1_id_1' }))
     expect(entryIndexes).toContainEqual(expect.objectContaining({ name: 'kind_1_id_1' }))

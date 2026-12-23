@@ -2,6 +2,8 @@ import { TypeMetadataStorage } from '../../storages/metadata.storage'
 import { Type } from '../../utils'
 
 export interface ReferenceSetOptions {
+  /** Индекс для поиска по участнику набора. */
+  index?: boolean
   cascadeCleanup?: boolean // удаление использующихся моделей в свойстве при удалении родительской модели
   // 'unlink' by default
   onRefDeleting?: 'unlink' | 'restrict'
